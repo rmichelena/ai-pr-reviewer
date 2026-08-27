@@ -9,7 +9,6 @@ Run: python3 -m unittest discover -s tests
 """
 
 import os
-import re
 import sys
 import unittest
 
@@ -17,15 +16,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import ai_review as ar
 
-
-def parse_verdict(v_text: str) -> bool:
-    """Mirror of the verdict extraction in run_validation().
-
-    Kept in sync with ai_review.run_validation; if that logic moves into a
-    named function, import it here instead.
-    """
-    m = re.search(r"verdict\s*::\s*(KEEP|DISMISS)", v_text, re.IGNORECASE)
-    return m.group(1).upper() == "DISMISS" if m else False
+# Production functions under test — never re-implement their logic here, or a
+# fix in ai_review.py would leave these tests passing against a stale copy.
+parse_verdict = ar.parse_validator_verdict
 
 
 class ValidatorVerdictParsing(unittest.TestCase):
@@ -109,25 +102,65 @@ class FindingIdentity(unittest.TestCase):
                          self.f("X", path="src/queue.py").key)
 
 
+class ValidationWiring(unittest.TestCase):
+    """The parsed verdict must actually reach ValidationResult. Without this,
+    the parser tests above could pass while run_validation ignored them."""
+
+    DIFF = (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "--- a/src/x.py\n+++ b/src/x.py\n"
+        "@@ -1,2 +1,3 @@\n context\n+added line\n"
+    )
+
+    def _validate_with_response(self, response):
+        finding = ar.Finding("High", "t", "src/x.py", 2, "r", "f", "N/A")
+        original = ar.call_llm
+        ar.call_llm = lambda *a, **k: (response, {"prompt_tokens": 1,
+                                                  "completion_tokens": 1,
+                                                  "total_tokens": 2})
+        try:
+            return ar.run_validation(finding, self.DIFF, "some/model")
+        finally:
+            ar.call_llm = original
+
+    def test_dismissal_reaches_the_result(self):
+        self.assertTrue(self._validate_with_response("verdict:: DISMISS").dismissed)
+
+    def test_keep_reaches_the_result(self):
+        self.assertFalse(self._validate_with_response("verdict:: KEEP").dismissed)
+
+    def test_unparseable_response_reaches_the_result_as_kept(self):
+        self.assertFalse(self._validate_with_response("verdict: DISMISS").dismissed)
+
+    def test_transport_failure_keeps_the_finding_without_error_flag_loss(self):
+        finding = ar.Finding("High", "t", "src/x.py", 2, "r", "f", "N/A")
+        original = ar.call_llm
+
+        def boom(*a, **k):
+            raise ar.LLMError("all models failed")
+
+        ar.call_llm = boom
+        try:
+            result = ar.run_validation(finding, self.DIFF, "some/model")
+        finally:
+            ar.call_llm = original
+        self.assertFalse(result.dismissed)
+        self.assertIsNotNone(result.error)
+
+
 class VoteThreshold(unittest.TestCase):
     """The adaptive threshold is bimodal: with heterogeneous models it either
     suppresses everything (all passes healthy) or filters nothing (any pass
     failed). Encoded here so a future clusterer must change these numbers."""
 
-    @staticmethod
-    def effective_min_votes(min_votes, n_models, successful):
-        if successful >= n_models:
-            return min(min_votes, successful)
-        return max(1, min_votes - (n_models - successful))
-
     def test_all_passes_healthy_requires_consensus(self):
-        self.assertEqual(self.effective_min_votes(2, 3, 3), 2)
+        self.assertEqual(ar.effective_vote_threshold(2, 3, 3), 2)
 
     def test_one_failed_pass_disables_the_filter(self):
-        self.assertEqual(self.effective_min_votes(2, 3, 2), 1)
+        self.assertEqual(ar.effective_vote_threshold(2, 3, 2), 1)
 
     def test_two_failed_passes_disable_the_filter(self):
-        self.assertEqual(self.effective_min_votes(2, 3, 1), 1)
+        self.assertEqual(ar.effective_vote_threshold(2, 3, 1), 1)
 
 
 class FindingBlockParsing(unittest.TestCase):

@@ -858,6 +858,23 @@ def estimate_cost(model_id: str, usage: dict[str, int]) -> float:
 # Single review pass (for parallel execution)
 # ---------------------------------------------------------------------------
 
+def effective_vote_threshold(
+    min_votes: int, total_models: int, successful_passes: int
+) -> int:
+    """Votes a finding needs to survive, lowered when passes fail.
+
+    Adaptive threshold: when some models fail, lower the bar proportionally.
+    With 3/3 models: require min_votes (default 2)
+    With 2/3 models: require max(1, min_votes - 1) = 1 (any single finding)
+    With 1/3 models: require 1 (but flag as low-confidence)
+
+    The result is bimodal in practice — see tests/test_parsing.py.
+    """
+    if successful_passes >= total_models:
+        return min(min_votes, successful_passes)
+    return max(1, min_votes - (total_models - successful_passes))
+
+
 @dataclass
 class PassResult:
     findings: list[Finding]
@@ -908,6 +925,21 @@ class ValidationResult:
     cost: float = 0.0
 
 
+VERDICT_RE = re.compile(r"verdict\s*::\s*(KEEP|DISMISS)", re.IGNORECASE)
+
+
+def parse_validator_verdict(v_text: str) -> bool:
+    """Return True when the validator dismissed the finding.
+
+    Fails open: a response with no parseable ``verdict::`` marker returns
+    False, so the finding is kept. Also first-match-wins, so a response that
+    reasons about dismissing before landing on KEEP reads as a dismissal.
+    Both behaviours are pinned in tests/test_parsing.py.
+    """
+    m = VERDICT_RE.search(v_text)
+    return m.group(1).upper() == "DISMISS" if m else False
+
+
 def run_validation(
     finding: Finding,
     diff: str,
@@ -928,8 +960,7 @@ def run_validation(
         return ValidationResult(finding, dismissed=False, error=str(e))
 
     cost = estimate_cost(validator_model, v_usage)
-    m = re.search(r"verdict\s*::\s*(KEEP|DISMISS)", v_text, re.IGNORECASE)
-    dismissed = m.group(1).upper() == "DISMISS" if m else False
+    dismissed = parse_validator_verdict(v_text)
     return ValidationResult(finding, dismissed=dismissed, usage=v_usage, cost=cost)
 
 
@@ -1063,14 +1094,8 @@ def main() -> None:
         return
 
     # --- Majority vote ---
-    # Adaptive threshold: when some models fail, lower the bar proportionally.
-    # With 3/3 models: require min_votes (default 2)
-    # With 2/3 models: require max(1, min_votes - 1) = 1 (any single finding)
-    # With 1/3 models: require 1 (but flag as low-confidence)
-    if successful_passes >= len(models):
-        effective_min_votes = min(min_votes, successful_passes)
-    else:
-        effective_min_votes = max(1, min_votes - (len(models) - successful_passes))
+    effective_min_votes = effective_vote_threshold(
+        min_votes, len(models), successful_passes)
     low_confidence = successful_passes < len(models)
 
     voted = {k: f for k, f in all_findings.items() if f.votes >= effective_min_votes}
